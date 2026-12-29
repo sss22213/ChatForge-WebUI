@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  ArrowDown, Bot, ChevronRight, Eraser, GitFork, ListOrdered, MemoryStick,
-  MessageCircleQuestion, MessagesSquare, Plus, SlidersHorizontal, X,
+  ArrowDown, Bot, ChevronRight, Combine, Download, Eraser, GitFork, ListOrdered, Loader2,
+  LockOpen, MemoryStick, MessageCircleQuestion, MessagesSquare, Plus, SlidersHorizontal, X,
 } from "lucide-react";
-import { activeChatModel, sessionFor, useChat } from "../store/chat";
+import { activeChatModel, contextMessages, sessionFor, useChat } from "../store/chat";
 import { useT } from "../i18n";
-import { fetchLookupStatus } from "../lib/api";
+import { fetchLookupStatus, updateLookup } from "../lib/api";
 import { AgentSettings } from "./SettingsModal";
 import { ForkDialog } from "./ForkConversation";
 
@@ -16,7 +16,7 @@ const gib = (bytes) => (bytes / 2 ** 30).toFixed(2) + " GiB";
 function summarizeLookup(data, model) {
   if (!data.enabled) return { state: "disabled" };
   const tables = data.tables.filter((table) => table.models.includes(modelKey(model)));
-  if (!tables.length) return { state: "idle" };
+  if (!tables.length) return { state: data.released?.[modelKey(model)] || "idle" };
   const failed = tables.find((table) => table.state === "fallback");
   const state = ["fallback", "locking", "pending", "locked", "small"]
     .find((name) => tables.some((table) => table.state === name));
@@ -30,8 +30,23 @@ function summarizeLookup(data, model) {
 
 function useLookup(model, expanded) {
   const [info, setInfo] = useState(null);
+  const [action, setAction] = useState("");
+  const [error, setError] = useState(null);
+  const change = async (name) => {
+    if (!model || action) return;
+    setAction(name);
+    setError(null);
+    try {
+      const result = summarizeLookup(await updateLookup(model, name), model);
+      setInfo({ ...result, model });
+    } catch (e) {
+      setError({ model, message: e.message });
+    } finally {
+      setAction("");
+    }
+  };
   useEffect(() => {
-    if (!model) return;
+    if (!model || action) return;
     let timer;
     let request;
     const refresh = async () => {
@@ -58,8 +73,11 @@ function useLookup(model, expanded) {
       request?.abort();
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [model, expanded]);
-  return model && info?.model === model ? info : null;
+  }, [model, expanded, action]);
+  return {
+    lookup: model && info?.model === model ? info : null,
+    action, change, error: error?.model === model ? error.message : null,
+  };
 }
 
 function ToolsDialog({ title, close, children }) {
@@ -92,7 +110,11 @@ export default function ChatTools() {
     const last = s.currentConversation()?.messages?.at(-1);
     return last?.role === "reset" ? null : last?.id;
   });
-  const busy = useChat((s) => !!sessionFor(s).run || (!!s.currentId && s.compacting === s.currentId));
+  const compact = useChat((s) => s.compact);
+  const compacting = useChat((s) => s.compacting);
+  const compactingHere = useChat((s) => !!s.currentId && s.compacting === s.currentId);
+  const canCompact = useChat((s) => contextMessages(s.currentConversation()?.messages).length >= 3);
+  const busy = useChat((s) => !!sessionFor(s).run) || compactingHere;
   const model = useChat((s) => activeChatModel(s, s.currentConversation()));
   const engine = useChat((s) => s.settings.engine);
   const agent = useChat((s) => s.settings.agentConfig);
@@ -100,8 +122,10 @@ export default function ChatTools() {
   const setSettings = useChat((s) => s.setSettings);
   const create = useChat((s) => s.createConversation);
   const reset = useChat((s) => s.resetContext);
-  const lookup = useLookup(engine === "ollama" ? model : "", panel === "tools");
+  const { lookup, action, change, error } = useLookup(engine === "ollama" ? model : "", panel === "tools");
   const memory = lookup && t("lookup_" + lookup.state);
+  const canPreload = ["idle", "released", "shared", "fallback"].includes(lookup?.state);
+  const canRelease = ["locked", "locking", "pending", "fallback"].includes(lookup?.state);
   const empty = !lastId;
   const unavailable = empty || busy;
   const close = () => setPanel({});
@@ -115,7 +139,7 @@ export default function ChatTools() {
   const showAgents = () => setPanel({ panel: "agents" });
   const showFork = () => setPanel({ forkId: lastId });
   const agentStatus = t(agent?.enabled ? "on" : "off");
-  const button = "flex items-center gap-1 rounded-lg px-2 py-1.5 hover:bg-ink-750 disabled:cursor-not-allowed disabled:text-gray-500";
+  const button = "flex items-center gap-1 rounded-lg px-1 py-1.5 hover:bg-ink-750 disabled:cursor-not-allowed disabled:text-gray-500 sm:px-2";
   const actions = [
     [Plus, t("newChat"), t("newChatHelp"), create],
     [GitFork, t("forkChat"), t("forkHelp"), showFork, unavailable],
@@ -135,11 +159,18 @@ export default function ChatTools() {
         <button onClick={clear} disabled={unavailable} className={button}>
           <Eraser size={14} className="hidden sm:block" />{t("resetContext")}
         </button>
-        <button onClick={showAgents} aria-haspopup="dialog" className={button}>
-          <Bot size={14} className="hidden sm:block" />{t("agents")}
-          <span className={agent?.enabled ? "text-emerald-300" : "text-gray-400"}>{agentStatus}</span>
-        </button>
-        {lookup && ["locked", "locking", "pending", "fallback"].includes(lookup.state) && (
+        <div className="flex items-center gap-x-0.5 sm:gap-x-1">
+          <button onClick={showAgents} aria-haspopup="dialog" className={button}>
+            <Bot size={14} className="hidden sm:block" />{t("agents")}
+            <span className={agent?.enabled ? "text-emerald-300" : "text-gray-400"}>{agentStatus}</span>
+          </button>
+          <button onClick={() => compact()} disabled={!canCompact || !!compacting || busy || !model}
+            title={t(canCompact ? "compactHint" : "compactTooShort")} className={button}>
+            {compactingHere ? <Loader2 size={14} className="animate-spin" /> : <Combine size={14} className="hidden sm:block" />}
+            {t(compactingHere ? "compacting" : "compact")}
+          </button>
+        </div>
+        {canRelease && (
           <button onClick={showTools} title={memory} data-testid="lookup-badge"
             className={"ml-auto hidden items-center gap-1 rounded-lg px-2 py-1.5 tabular-nums hover:bg-ink-750 sm:flex " +
               (lookup.state === "fallback" ? "text-amber-300" : "text-emerald-300")}>
@@ -174,7 +205,7 @@ export default function ChatTools() {
             <div data-testid="lookup-status" className="rounded-xl bg-ink-900 p-3">
               <div className="flex flex-wrap items-center gap-2">
                 <MemoryStick size={16} />{t("lookupTitle")}
-                <span className={"ml-auto tabular-nums " + (lookup?.state === "fallback" ? "text-amber-300" : "text-emerald-300")}>
+                <span role="status" className={"ml-auto tabular-nums " + (lookup?.state === "fallback" ? "text-amber-300" : "text-emerald-300")}>
                   {memory || t("loading")}{!!lookup?.total && " · " + gib(lookup.locked)}
                 </span>
               </div>
@@ -182,6 +213,20 @@ export default function ChatTools() {
                 max={lookup.total} value={lookup.locked} />}
               <p className="mt-1.5 break-all text-xs text-gray-400">{model}</p>
               {lookup?.detail && <p className="mt-1 break-words text-xs text-amber-200">{lookup.detail}</p>}
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button onClick={() => change("preload")} disabled={!!action || !canPreload}
+                  className="flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500/15 px-2 py-2 text-xs font-medium text-emerald-300 enabled:hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-50">
+                  {action === "preload" ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                  {t("lookupPreload")}
+                </button>
+                <button onClick={() => change("release")} disabled={!!action || !canRelease}
+                  className="flex items-center justify-center gap-1.5 rounded-lg border border-ink-600 px-2 py-2 text-xs font-medium text-gray-200 enabled:hover:bg-ink-750 disabled:cursor-not-allowed disabled:opacity-50">
+                  {action === "release" ? <Loader2 size={14} className="animate-spin" /> : <LockOpen size={14} />}
+                  {t("lookupRelease")}
+                </button>
+              </div>
+              {error && <p role="alert" className="mt-2 break-words text-xs text-amber-200">{error}</p>}
+              <p className="mt-2 text-xs leading-relaxed text-gray-400">{t("lookupHelp")}</p>
             </div>
           )}
           <div className="space-y-3">

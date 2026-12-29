@@ -524,6 +524,15 @@ The top-bar selector switches the **AI engine**:
   model is released, provided it has yet to start reading the new table.
   Check `GET /api/ollama/lookup` for the effective limit, model names, locked bytes and
   state (`pending`, `locking`, `locked`, `small` or `fallback` with a reason).
+  The **Ollama lookup RAM** controls in **Chat tools** act on the selected model.
+  **Preload to RAM** can warm a model before its first chat using only `/api/show`.
+  The tables stay pinned until you release them or switch away. Once Ollama starts
+  the model, normal unload handling takes over. **Release RAM** cancels a pending
+  preload or unlocks the tables while chats continue. Polling and new chats leave
+  them unlocked until you preload again or the model reloads. If another model
+  still needs the same file, the panel reports that it remains shared.
+  Both `POST /api/ollama/lookup/preload` and `POST /api/ollama/lookup/release`
+  accept `{"model":"<model name>"}` and return the updated lookup status.
   Leave `OLLAMA_MODELS_DIR` unset to disable this feature.
 - **Claude CLI** — uses your **already-logged-in `claude` (Claude Code)**. The CLI is launched
   with `--tools ""` (all built-in tools disabled, so Claude never touches the backend
@@ -735,7 +744,10 @@ it shows the current lookup table status and the amount of RAM actually locked.
   Switch back to find an unsent draft. Scroll up during a reply to read earlier messages,
   even while previews and galleries arrive. Scroll to the bottom or click the down arrow
   to follow updates again.
-- **Reset context** (eraser in the toolbar) keeps the transcript on screen and adds a divider.
+- **Compact** next to **Subagents** above the message box summarizes older messages
+  and keeps the latest exchange. It becomes available with at least three messages
+  in the current context and no reply in progress in that chat.
+- **Reset context** (eraser above the message box) keeps the transcript on screen and adds a divider.
   Future model requests, image numbering, automatic skill selection and summaries start after
   that divider. Reset also clears the draft, pending attachments and queue for this conversation.
   It keeps the current settings and leaves the loaded model alone.

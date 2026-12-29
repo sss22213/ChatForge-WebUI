@@ -5,8 +5,6 @@ import {
   PanelLeftOpen,
   Wand2,
   Globe,
-  Combine,
-  Eraser,
   Loader2,
   History,
   Layers,
@@ -19,7 +17,7 @@ import {
   Check,
   AlertCircle,
 } from "lucide-react";
-import { useChat, contextMessages, hasRuns, useConversationSettings, activeChatModel, skillSelection, SKILL_MODES } from "../store/chat";
+import { useChat, hasRuns, useConversationSettings, activeChatModel, skillSelection, SKILL_MODES } from "../store/chat";
 import { useT } from "../i18n";
 import { navigate } from "../Root";
 
@@ -41,15 +39,8 @@ export default function TopBar({
   const setEngine = useChat((s) => s.setEngine);
   const health = useChat((s) => s.health);
   const usage = useChat((s) => s.sessions[s.currentId]?.usage);
-  const busy = useChat((s) => !!s.sessions[s.currentId]?.run);
-  const resetContext = useChat((s) => s.resetContext);
-  const compact = useChat((s) => s.compact);
-  const compacting = useChat((s) => s.compacting); // 正在壓縮的對話 id（同時只壓縮一則）
   const setConversationModel = useChat((s) => s.setConversationModel);
   const currentConversation = useChat((s) => s.currentConversation());
-  const compactingHere = !!compacting && compacting === currentConversation?.id;
-  const contextSize = contextMessages(currentConversation?.messages).length;
-
   // 對話沿用自己的 model；變更時同步到對話與全域預設。
   // 若對話的 model 不在目前引擎的清單中（例如切換引擎後），退回全域預設。
   const activeModel = activeChatModel({ models, settings }, currentConversation);
@@ -173,38 +164,13 @@ export default function TopBar({
 
       <div className="flex-1" />
 
-      {/* Context 用量 + 壓縮 */}
+      {/* Context 用量 */}
       {usage && (
         <ContextMeter
           used={usage.prompt_tokens}
           total={usage.num_ctx || settings.numCtx}
         />
       )}
-      {contextSize > 0 && (
-        <button title={t("resetContext")} disabled={busy || compactingHere}
-          onClick={() => { if (window.confirm(t("resetConfirm"))) resetContext(); }}
-          className="rounded-lg p-2 text-gray-400 hover:bg-ink-750 disabled:opacity-40">
-          <Eraser size={16} />
-        </button>
-      )}
-      {contextSize >= 3 && (
-        <button
-          onClick={() => compact()}
-          disabled={!!compacting || busy}
-          title={t("compactHint")}
-          className="flex shrink-0 items-center gap-1.5 rounded-lg border border-ink-600 px-2.5 py-1.5 text-xs text-gray-300 hover:bg-ink-750 disabled:opacity-60"
-        >
-          {compactingHere ? (
-            <Loader2 size={14} className="animate-spin" />
-          ) : (
-            <Combine size={14} />
-          )}
-          <span className="hidden xl:inline">
-            {compactingHere ? t("compacting") : t("compact")}
-          </span>
-        </button>
-      )}
-
       {/* 服務狀態 */}
       <div className="hidden items-center gap-3 text-xs text-gray-400 xl:flex">
         <StatusDot ok={health.ollama} label="Ollama" />

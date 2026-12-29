@@ -16,6 +16,16 @@ export async function fetchLookupStatus(signal) {
   return r.json();
 }
 
+export async function updateLookup(model, action) {
+  const r = await fetch(`/api/ollama/lookup/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model }),
+  });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return r.json();
+}
+
 // 只通知後端切換查表。切換模型不等待網路，也不要求 Ollama 載入或卸載模型。
 export function notifyOllamaSelection(previous, current) {
   if (previous === current) return;

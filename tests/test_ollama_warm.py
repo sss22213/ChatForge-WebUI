@@ -131,6 +131,136 @@ class LookupTests(unittest.IsolatedAsyncioTestCase):
         self.manager.switch("qwen4", "")
         self.assertEqual(await self.refresh(), [])
 
+    async def test_manual_release_survives_poll_and_chat_until_preload_or_unload(self):
+        self.check_lock_support()
+        await self.start()
+        await self.refresh()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://webui") as web:
+            url = "/api/ollama/lookup/"
+            body = {"model": "qwen4:latest"}
+            with self.manager.using("qwen4"):
+                response = await web.post(url + "release", json=body)
+                self.assertEqual(response.json()["released"], {"qwen4": "released"})
+                self.assertEqual(locked_bytes(), self.before)
+                self.assertEqual(await self.refresh(), [])
+            with self.manager.using("qwen4"):
+                self.assertEqual(await self.refresh(), [])
+            for _ in range(2):
+                self.assertEqual((await web.post(url + "preload", json=body)).status_code, 200)
+            self.assertEqual((await self.refresh())[0]["state"], "locked")
+            self.assertEqual(locked_bytes(), self.before + 3 * PAGE)
+            self.assertEqual(self.shown, ["qwen4:latest"])
+            self.assertEqual((await web.post(url + "other", json=body)).status_code, 422)
+            self.assertEqual((await web.post(url + "release", json={"model": " "})).status_code, 422)
+            await web.post(url + "release", json=body)
+        self.running = []
+        self.assertEqual(await self.refresh(), [])
+        self.assertEqual(self.manager.status()["released"], {})
+        self.running = [{"name": "qwen4"}]
+        self.assertEqual((await self.refresh())[0]["state"], "locked")
+
+    async def test_preload_before_ollama_starts_uses_only_show_then_tracks_unload(self):
+        self.check_lock_support()
+        await self.start()
+        self.running = []
+        reader = self.enterContext(patch.object(warm, "read_tables", wraps=warm.read_tables))
+        client = httpx.AsyncClient(transport=httpx.MockTransport(self.mock_ollama))
+        with patch.object(httpx, "AsyncClient", return_value=client):
+            await main.ollama_lookup_action("preload", main.OllamaLookupRequest(model="qwen4"))
+        self.assertEqual(self.shown, ["qwen4"])
+        for _ in range(2):
+            self.assertEqual((await self.refresh())[0]["state"], "locked")
+        self.running = [{"name": "qwen4:latest", "digest": "v1"}]
+        self.assertEqual((await self.refresh())[0]["state"], "locked")
+        reader.assert_called_once_with(self.blob)
+        self.running = []
+        self.assertEqual(await self.refresh(), [])
+        self.assertEqual(locked_bytes(), self.before)
+
+    async def test_switch_or_release_clears_preload_before_first_chat(self):
+        self.check_lock_support()
+        await self.start()
+        self.running = []
+        for action in ("release", "switch"):
+            client = httpx.AsyncClient(transport=httpx.MockTransport(self.mock_ollama))
+            with patch.object(httpx, "AsyncClient", return_value=client):
+                await self.manager.preload("qwen4")
+            self.assertEqual((await self.refresh())[0]["state"], "locked")
+            if action == "release":
+                await self.manager.release("qwen4:latest")
+            else:
+                self.manager.switch("qwen4:latest", "other")
+            self.assertEqual(await self.refresh(), [])
+            self.assertEqual(locked_bytes(), self.before)
+
+    async def test_manual_release_preserves_alias_and_preload_retries_budget(self):
+        self.check_lock_support()
+        await self.start()
+        self.running.append({"name": "alias"})
+        self.memory.return_value = 0
+        with self.assertLogs("webui", level="WARNING"):
+            self.assertEqual((await self.refresh())[0]["state"], "fallback")
+        self.memory.return_value = 4 << 30
+        await self.manager.preload("qwen4")
+        self.assertEqual((await self.refresh())[0]["state"], "locked")
+        await self.manager.release("alias")
+        self.assertEqual((await self.refresh())[0]["models"], ["qwen4"])
+        self.assertEqual(self.manager.status()["released"], {"alias": "shared"})
+        self.assertEqual(locked_bytes(), self.before + 3 * PAGE)
+        await self.manager.release("qwen4")
+        self.assertEqual(await self.refresh(), [])
+        self.assertEqual(locked_bytes(), self.before)
+
+    async def test_preload_cannot_restore_a_model_after_switch_during_show(self):
+        await self.start()
+        self.running = []
+
+        async def switch_during_show(request):
+            self.manager.switch("qwen4", "other")
+            return self.mock_ollama(request)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(switch_during_show))
+        with patch.object(httpx, "AsyncClient", return_value=client), self.assertRaises(RuntimeError):
+            await self.manager.preload("qwen4")
+        self.assertEqual(await self.refresh(), [])
+        self.assertEqual(locked_bytes(), self.before)
+
+    async def test_manual_release_during_preload_waits_for_unlock(self):
+        self.check_lock_support()
+        await self.start()
+        started, resume = threading.Event(), threading.Event()
+        original = warm._LinuxMemory.lock
+
+        def slow_lock(obj, address, size):
+            original(obj, address, size)
+            started.set()
+            resume.wait(3)
+
+        with patch.object(warm._LinuxMemory, "lock", slow_lock):
+            try:
+                await self.manager.refresh(self.client)
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                release = asyncio.create_task(self.manager.release("qwen4"))
+                await asyncio.sleep(0)
+                self.assertFalse(release.done())
+                self.assertEqual(locked_bytes(), self.before + PAGE)
+            finally:
+                resume.set()
+            await asyncio.wait_for(release, 2)
+        self.assertEqual(locked_bytes(), self.before)
+        self.assertEqual(await self.refresh(), [])
+
+    async def test_preload_requires_mount_and_local_blob(self):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://webui") as web:
+            url = "/api/ollama/lookup/preload"
+            body = {"model": "mock"}
+            self.assertEqual((await web.post(url, json=body)).status_code, 409)
+            await self.start()
+            transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"modelfile": "FROM /etc/passwd"}))
+            with patch.object(httpx, "AsyncClient", return_value=httpx.AsyncClient(transport=transport)):
+                self.assertEqual((await web.post(url, json=body)).status_code, 502)
+        self.assertEqual(self.manager.status()["tables"], [])
+
     async def test_switch_can_use_capacity_released_by_last_chat(self):
         self.check_lock_support()
         await self.start()

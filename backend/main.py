@@ -180,6 +180,25 @@ async def ollama_lookup() -> dict[str, Any]:
     return ollama_warm.manager.status()
 
 
+class OllamaLookupRequest(BaseModel):
+    model: str = Field(min_length=1, pattern=r"\S")
+
+
+@app.post("/api/ollama/lookup/{action}")
+async def ollama_lookup_action(action: Literal["preload", "release"], req: OllamaLookupRequest) -> dict[str, Any]:
+    manager = ollama_warm.manager
+    if action == "release":
+        await manager.release(req.model)
+    else:
+        try:
+            await manager.preload(req.model)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from e
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as e:
+            raise HTTPException(502, describe(e)) from e
+    return manager.status()
+
+
 class OllamaReloadRequest(BaseModel):
     model: str
     # 跟聊天送的 num_ctx 一樣，載入後第一次聊天才不會再重載

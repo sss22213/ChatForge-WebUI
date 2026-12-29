@@ -18,6 +18,8 @@ try {
   page.setDefaultTimeout(5000);
   const requests = [];
   const selections = [];
+  const lookupActions = [];
+  let released = false;
   const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64");
   await page.route("**/images/**", (route) => route.fulfill({ body: pixel, contentType: "image/png" }));
   await page.route("**/api/**", (route) => {
@@ -27,18 +29,24 @@ try {
       selections.push(route.request().postDataJSON());
       return route.continue();
     }
+    if (path.startsWith("/api/ollama/lookup/")) {
+      const { model } = route.request().postDataJSON();
+      lookupActions.push([path.split("/").at(-1), model]);
+      if (model === "other") return route.fulfill({ status: 502, json: { detail: "Cannot find model" } });
+      released = path.endsWith("/release");
+    }
     if (/^\/api\/(chat|conversations)(\/|$)/.test(path)) return route.continue();
     const data = {
       "/api/engines": { ollama: true, strata: true }, "/api/models": [{ name: "mock", supports_tools: true }, { name: "other" }],
-      "/api/ollama/lookup": { enabled: true, tables: [
+      "/api/ollama/lookup": { enabled: true, released: released ? { mock: "released" } : {}, tables: [
         { models: ["mock"], state: "small", total_bytes: 0, locked_bytes: 0 },
         { models: ["mock"], state: "locked", total_bytes: 3 * 2 ** 30, locked_bytes: 3 * 2 ** 30 },
         { models: ["other"], state: "fallback", total_bytes: 2 ** 30, locked_bytes: 0, detail: "memlock limit" },
-      ] },
+      ].filter((t) => !released || !t.models.includes("mock")) },
       "/api/ui-settings": { systemPrompt: "SYS" }, "/api/compact": { summary: "summary only" },
       "/api/health": { ollama: true, a1111: false },
     };
-    return route.fulfill({ json: data[path] ?? [] });
+    return route.fulfill({ json: data[path.startsWith("/api/ollama/lookup/") ? "/api/ollama/lookup" : path] ?? [] });
   });
   const input = page.locator("textarea").first();
   const byTitle = (title) => page.locator(`button[title="${title}"]`);
@@ -60,10 +68,22 @@ try {
   const tool = (name) => tools.getByRole("button", { name });
   const panel = page.getByRole("dialog", { name: "對話功能" });
   const lookup = page.getByTestId("lookup-status");
+  const preload = lookup.getByRole("button", { name: "預載到 RAM" });
+  const release = lookup.getByRole("button", { name: "釋放 RAM" });
+  assert.equal(await page.locator("header .lucide-eraser, header .lucide-combine").count(), 0);
+  assert.ok(await tool("壓縮對話").isEnabled());
+  assert.ok(await tool("子代理").evaluate((el) => el.nextElementSibling?.innerText.includes("壓縮對話")));
   assert.match(await page.getByTestId("lookup-badge").innerText(), /3\.00 GiB/);
   await tool("對話功能").click();
   await panel.waitFor();
   assert.match(await lookup.innerText(), /已鎖定 · 3\.00 GiB/);
+  assert.ok(await preload.isDisabled());
+  await release.click();
+  await lookup.getByText("已釋放").waitFor();
+  assert.ok(await release.isDisabled());
+  await preload.click();
+  await lookup.getByText(/已鎖定 · 3\.00 GiB/).waitFor();
+  assert.deepEqual(lookupActions, [["release", "mock"], ["preload", "mock"]]);
   await panel.getByRole("button", { name: /子代理/ }).click();
   assert.equal(await page.getByRole("switch", { name: "允許模型分派子任務" }).isChecked(), false);
   await page.keyboard.press("Escape");
@@ -75,6 +95,7 @@ try {
   await page.locator('aside [title="生成圖片中"]').waitFor();
   await page.locator("aside").getByText("生成圖片中", { exact: true }).waitFor();
   assert.ok(await tool("清空上下文").isDisabled());
+  assert.ok(await tool("壓縮對話").isDisabled());
   const scroll = page.locator(".flex-1.overflow-y-auto").filter({ has: page.getByText("old-A-44") }).last();
   const distance = () => scroll.evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight);
   await scroll.evaluate((e) => { e.scrollTop -= 480; });
@@ -106,6 +127,7 @@ try {
   page.once("dialog", (d) => d.accept());
   await tool("清空上下文").click();
   await wait("從這裡開始新的上下文");
+  assert.ok(await tool("壓縮對話").isDisabled());
   await send("holdA");
   await page.locator('aside [title="思考中…"]').waitFor();
   assert.deepEqual(requests.at(-1).messages, [{ role: "system", content: "SYS" }, { role: "user", content: "holdA" }]);
@@ -233,6 +255,17 @@ try {
   await tool("對話功能").click();
   await lookup.getByText("memlock limit").waitFor();
   assert.doesNotMatch(await lookup.innerText(), /3\.00 GiB/);
+  await preload.click();
+  await lookup.getByRole("alert").filter({ hasText: "Cannot find model" }).waitFor();
+  assert.deepEqual(lookupActions.at(-1), ["preload", "other"]);
+  await page.keyboard.press("Escape");
+  const agentsBox = await tool("子代理").boundingBox();
+  const compactBox = await tool("壓縮對話").boundingBox();
+  assert.ok(agentsBox.y === compactBox.y && compactBox.x + compactBox.width <= 390);
+  await tool("壓縮對話").click();
+  await wait("summary only");
+  await wait("對話摘要");
+  console.log("OK lookup controls, compact action and mobile layout");
   console.log("OK lookup selection on explicit model and engine changes only");
   assert.deepEqual(errors, []);
 } finally {

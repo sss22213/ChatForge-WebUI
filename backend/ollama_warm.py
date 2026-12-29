@@ -1,6 +1,6 @@
 """Ollama 大型查表的生命週期。
 
-/api/ps 決定哪些模型已經載入，/api/show 的 FROM 決定對應的唯讀 blob。
+/api/ps 追蹤已載入的模型，手動預載也能先透過 /api/show 找到唯讀 blob。
 同一份檔案由所有對話和模型別名共用，僅映射大型 token_embd.weight 張量。
 mlock 會把尚未讀取的頁面帶進 RAM。只在背景工作執行緒分批鎖定，
 卸載時 munlock 和 munmap。任何一步失敗都讓 Ollama 照常使用其原有的讀取方式。
@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -331,6 +331,13 @@ def _key(model: str) -> str:
     return model.strip().removesuffix(":latest")
 
 
+async def _model_blobs(client: httpx.AsyncClient, base: str, model: str) -> tuple[str, ...]:
+    show = await client.post(f"{base}/api/show", json={"model": model})
+    show.raise_for_status()
+    source = show.json().get("modelfile") or ""
+    return tuple(dict.fromkeys(_BLOB_FROM.findall(source)))
+
+
 class TableManager:
     """事件迴圈管理模型的使用狀態。單一工作執行緒依序釋放舊檔、鎖定新檔。"""
 
@@ -340,6 +347,10 @@ class TableManager:
         self._wake = asyncio.Event()
         self._base = ""
         self._loaded: dict[str, tuple[str, tuple[str, ...]]] = {}
+        # 尚未出現在 /api/ps 的手動預載。模型載入後改由 _loaded 管理。
+        self._preloaded: dict[str, tuple[str, ...]] = {}
+        # 手動釋放後，同一次模型載入期間輪詢和聊天都不會重新上鎖。
+        self._released: set[str] = set()
         self._users: Counter[str] = Counter()
         self._switched: set[str] = set()
         self._reloading: Counter[str] = Counter()
@@ -363,40 +374,103 @@ class TableManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._watcher
             self._watcher = None
-        self._loaded.clear()
-        self._switched.clear()
-        self._sync()
+        self._clear_models()
         if self._pool:
             pool, self._pool = self._pool, None
             await asyncio.to_thread(pool.shutdown)
 
-    def _wanted(self, key: str) -> bool:
-        return key not in self._reloading and (key not in self._switched or self._users[key] > 0)
+    def _clear_models(self) -> None:
+        self._revision += 1
+        self._last_ok = 0.0
+        self._loaded.clear()
+        self._preloaded.clear()
+        self._released.clear()
+        self._switched.clear()
+        self._sync()
 
-    def _sync(self) -> None:
+    def _owners(self) -> dict[str, list[str]]:
+        owners: dict[str, list[str]] = {}
+        models = {key: blobs for key, (_, blobs) in self._loaded.items()}
+        for key, blobs in (models | self._preloaded).items():
+            if key in self._reloading or key in self._released:
+                continue
+            if key in self._switched and not self._users[key]:
+                continue
+            for name in blobs:
+                owners.setdefault(name, []).append(key)
+        return owners
+
+    def _sync(self, retry: tuple[str, ...] = ()) -> Future | None:
         if not self._pool:
-            return
-        owners = {blob: model for model, (_, blobs) in self._loaded.items()
-                  if self._wanted(model) for blob in blobs}
+            return None
+        for key in self._switched - self._users.keys():
+            self._preloaded.pop(key, None)
+        owners = self._owners()
         retired = self._tables.keys() - owners.keys()
+        # 只重試失敗的檔案，不打斷同一模型已經鎖定或正在讀取的檔案。
+        retired.update(name for name in retry if name in self._tables and self._tables[name].state == "fallback")
+        last_release = None
         for name in retired:
             table = self._tables.pop(name)
             table.stop.set()
-            self._pool.submit(table.release)
+            last_release = self._pool.submit(table.release)
         if retired:
             for table in self._tables.values():
                 self._pool.submit(table.retry_after_release)
-        for name, model in owners.items():
+        for name, models in owners.items():
             if name not in self._tables:
                 path = Path(OLLAMA_MODELS_DIR) / "blobs" / name
-                table = self._tables[name] = _Table(path, model)
+                table = self._tables[name] = _Table(path, models[0])
                 self._pool.submit(table.pin)
+        return last_release
+
+    async def preload(self, model: str) -> None:
+        """只讀模型資訊。即使模型尚未執行，也可先鎖定查表。"""
+        key = _key(model)
+        if not self._pool or key in self._reloading:
+            raise RuntimeError("查表功能尚未啟用，或模型正在重新載入")
+        base = settings_store.get_ollama_url()
+        if base != self._base:
+            self._base = base
+            self._clear_models()
+        blobs = self._preloaded.get(key) or self._loaded.get(key, ("", ()))[1]
+        if not blobs:
+            revision = self._revision
+            async with httpx.AsyncClient(timeout=10) as client:
+                blobs = await _model_blobs(client, base, model.strip())
+            if revision != self._revision or base != settings_store.get_ollama_url():
+                raise RuntimeError("預載期間模型狀態已變更，請重新操作")
+            if not blobs:
+                raise ValueError("找不到這個模型的本機 Ollama 檔案")
+            if key in self._loaded:
+                self._loaded[key] = self._loaded[key][0], blobs
+            else:
+                self._preloaded[key] = blobs
+            if not self._last_ok:
+                self._last_ok = time.monotonic()
+        self._released.discard(key)
+        self._switched.discard(key)
+        self._sync(retry=blobs)
+        self._wake.set()
+
+    async def release(self, model: str) -> None:
+        """只解除 WebUI 對這個模型的鎖定，其他別名仍可共用同一個 blob。"""
+        key = _key(model)
+        self._revision += 1
+        if key in self._loaded or key in self._preloaded:
+            self._released.add(key)
+        self._preloaded.pop(key, None)
+        # 工作執行緒依序處理。等到最後一個映射解除再回覆，斷線也要完成清理。
+        last_release = self._sync()
+        if last_release:
+            await asyncio.shield(asyncio.wrap_future(last_release))
 
     def switch(self, previous: str, current: str) -> None:
         """切換只影響 WebUI 的查表鎖定，絕不要求 Ollama 卸載別人的模型。"""
         old, new = _key(previous), _key(current)
         if not self._pool or old == new:
             return
+        self._revision += 1
         if old:
             self._switched.add(old)
         self._switched.discard(new)
@@ -440,6 +514,8 @@ class TableManager:
         self._reloading[key] += 1
         self._switched.discard(key)
         self._loaded.pop(key, None)
+        self._preloaded.pop(key, None)
+        self._released.discard(key)
         self._sync()
         try:
             yield
@@ -451,13 +527,11 @@ class TableManager:
             self._wake.set()
 
     async def refresh(self, client: httpx.AsyncClient) -> None:
-        revision = self._revision
         base = settings_store.get_ollama_url()
         if base != self._base:
             self._base = base
-            self._loaded.clear()
-            self._switched.clear()
-            self._sync()
+            self._clear_models()
+        revision = self._revision
         resp = await client.get(f"{base}/api/ps")
         resp.raise_for_status()
         running = resp.json()["models"]
@@ -481,10 +555,7 @@ class TableManager:
             else:
                 # 每次載入只查一次實體檔名，同名模型更新時不能使用舊的能力快取。
                 try:
-                    show = await client.post(f"{base}/api/show", json={"model": name})
-                    show.raise_for_status()
-                    source = show.json().get("modelfile") or ""
-                    latest[key] = digest, tuple(dict.fromkeys(_BLOB_FROM.findall(source)))
+                    latest[key] = digest, await _model_blobs(client, base, name)
                 except (httpx.HTTPError, ValueError, AttributeError, TypeError) as e:
                     log.warning("ollama warm: cannot identify %s: %s", name, e)
         # 較早送出的 /api/ps 或 /api/show 回來時，模型可能已被重新載入。
@@ -492,6 +563,9 @@ class TableManager:
             self._wake.set()
             return
         self._switched.intersection_update(present | self._users.keys())
+        self._released.intersection_update(present)
+        for key in present:
+            self._preloaded.pop(key, None)
         self._loaded = latest
         self._last_ok = time.monotonic()
         self._sync()
@@ -503,10 +577,9 @@ class TableManager:
                 try:
                     await self.refresh(client)
                 except Exception as e:
-                    if self._loaded and time.monotonic() - self._last_ok > OFFLINE_GRACE:
+                    if (self._loaded or self._preloaded) and time.monotonic() - self._last_ok > OFFLINE_GRACE:
                         log.warning("ollama warm: lost connection, releasing tables: %s", e)
-                        self._loaded.clear()
-                        self._sync()
+                        self._clear_models()
                 try:
                     async with asyncio.timeout(POLL_SECONDS):
                         await self._wake.wait()
@@ -516,12 +589,18 @@ class TableManager:
     def status(self) -> dict[str, Any]:
         # 同一份檔案只列一次，避免對使用別名的模型重複加總。
         tables = []
+        owners = self._owners()
         for name, table in self._tables.items():
-            models = [model for model, (_, blobs) in self._loaded.items()
-                      if name in blobs and self._wanted(model)]
-            tables.append({"models": models, "state": table.state, "locked_bytes": table.locked_bytes,
+            tables.append({"models": owners[name], "state": table.state, "locked_bytes": table.locked_bytes,
                            "total_bytes": table.total_bytes, "detail": table.detail})
-        return {"enabled": self._pool is not None, "memlock_limit_bytes": _memlock_limit(), "tables": tables}
+        released = {}
+        for key in self._released:
+            blobs = self._loaded.get(key, ("", ()))[1]
+            shared = any(name in owners and self._tables[name].state in ("pending", "locking", "locked")
+                         for name in blobs)
+            released[key] = "shared" if shared else "released"
+        return {"enabled": self._pool is not None, "memlock_limit_bytes": _memlock_limit(),
+                "tables": tables, "released": released}
 
 
 manager = TableManager()
