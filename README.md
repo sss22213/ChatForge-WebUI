@@ -1,11 +1,13 @@
-# Chat + Ollama + A1111 WebUI
+# ChatForge-WebUI
 
-An Open WebUI–style chat interface that wires together a local **Ollama** LLM and
-**A1111 (Stable Diffusion WebUI)**. The model decides on its own when to generate an
-image (every engine calls its tools through MCP: native function calling on Ollama / Strata,
-native MCP on the Claude, Codex and Gemini CLIs), and the result is rendered inline in the
-conversation. You can also switch the AI engine between **Ollama**, your logged-in
-**Claude CLI**, your logged-in **OpenAI Codex CLI**, **Gemini** through Antigravity CLI, and a local **Strata** server.
+ChatForge-WebUI is a self-hosted workspace for AI chat, image generation, illustrated
+stories, comics and automated workflows. Switch between **Ollama**, **Claude CLI**,
+**OpenAI Codex CLI**, **Gemini** through Antigravity CLI and a local **Strata** server.
+
+During a conversation, the model can call **A1111 (Stable Diffusion WebUI)** to generate
+images that appear inline with its reply. All engines use MCP tools through native
+function calling on Ollama and Strata or native MCP support in the Claude, Codex and
+Gemini CLIs.
 
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![chat: ollama](https://img.shields.io/badge/chat-ollama-blue)
@@ -506,7 +508,14 @@ The top-bar selector switches the **AI engine**:
   **Lookup-table models on a hard disk** such as Qwen4 can keep their large
   `per_layer_token_embd.weight` table in system RAM. On 64-bit Linux, point
   `OLLAMA_MODELS_DIR` in `.env` at the same physical `models` directory Ollama uses.
-  The backend mounts it read-only and checks Ollama's `/api/ps` every three seconds.
+  Docker Compose mounts it read-only. Recreate the backend container after changing
+  the mount. With the model directory available, **Settings → General → Ollama RAM
+  preloading** defaults to on. This switch applies to all chats and is saved across
+  restarts. Turning it off stops polling, cancels pending preloads and unlocks all
+  tables without interrupting chats. Turning it back on resumes automatic preloading
+  for running models. Neither action requires a restart.
+
+  While enabled, the backend checks Ollama's `/api/ps` every three seconds.
   When a model appears, a background worker maps its GGUF lookup tables of at least
   1 GiB combined with read-only shared `mmap`. It calls `mlock` in batches to read
   and lock the pages once. This never starts an inference or loads a model. Chats
@@ -522,9 +531,12 @@ The top-bar selector switches the **AI engine**:
   it releases any partial lock and leaves normal Ollama reads in place. If an older
   model still holds the lock budget, the worker can check the budget again when that
   model is released, provided it has yet to start reading the new table.
-  Check `GET /api/ollama/lookup` for the effective limit, model names, locked bytes and
+  Check `GET /api/ollama/lookup` for model directory availability (`available`),
+  preloading status (`enabled`), the effective limit, model names, locked bytes and
   state (`pending`, `locking`, `locked`, `small` or `fallback` with a reason).
-  The **Ollama lookup RAM** controls in **Chat tools** act on the selected model.
+  Use `PUT /api/ollama/lookup` with `{"enabled":false}` or `{"enabled":true}` to
+  change the setting. While enabled, the **Ollama lookup RAM** controls in
+  **Chat tools** act on the selected model.
   **Preload to RAM** can warm a model before its first chat using only `/api/show`.
   The tables stay pinned until you release them or switch away. Once Ollama starts
   the model, normal unload handling takes over. **Release RAM** cancels a pending
@@ -737,8 +749,9 @@ the prompt. To limit the picker, set `GEMINI_MODELS=gemini-4-neon,gemini-4-carbo
 
 Open **Chat tools** above the message box to start a chat, branch from the latest
 message, reset the current context or configure subagents. The panel also explains
-how to steer, queue, scroll and answer questions during a reply. For Ollama models
-it shows the current lookup table status and the amount of RAM actually locked.
+how to steer, queue, scroll and answer questions during a reply. With **Ollama RAM
+preloading** enabled, it shows the current Ollama model's lookup table status and
+the amount of RAM actually locked.
 
 - **New chat** opens an empty context with its own input, attachments and usage meter.
   Switch back to find an unsent draft. Scroll up during a reply to read earlier messages,

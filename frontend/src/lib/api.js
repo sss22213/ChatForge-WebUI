@@ -16,6 +16,16 @@ export async function fetchLookupStatus(signal) {
   return r.json();
 }
 
+export async function setLookupEnabled(enabled) {
+  const r = await fetch("/api/ollama/lookup", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return r.json();
+}
+
 export async function updateLookup(model, action) {
   const r = await fetch(`/api/ollama/lookup/${action}`, {
     method: "POST",

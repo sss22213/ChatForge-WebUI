@@ -32,7 +32,7 @@ _CACHE_FILE = DATA_DIR / "booru_characters_cache.json"
 _CACHE_TTL = 30 * 24 * 3600  # 30 天內不重抓
 _CACHE_VERSION = 2           # 改抓取規模/格式時 +1，舊快取會自動失效重抓
 _DANBOORU = "https://danbooru.donmai.us/tags.json"
-_UA = "webui-gen-image/1.0 (character tag search)"
+_UA = "ChatForge-WebUI/1.0 (character tag search)"
 
 _lock = threading.Lock()
 _combined_cache: list[dict[str, str]] | None = None

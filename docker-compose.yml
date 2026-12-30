@@ -1,4 +1,4 @@
-# Chat + Ollama + A1111 WebUI
+# ChatForge-WebUI
 #
 # 注意：ollama 與 A1111 已在「另外的」docker 容器中執行、且 port 發佈到主機
 # (11434 / 7860)。本 compose 只負責 WebUI 自身（backend + frontend），

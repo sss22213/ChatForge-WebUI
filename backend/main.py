@@ -67,7 +67,7 @@ async def lifespan(app: FastAPI):
         await ollama_warm.manager.close()
 
 
-app = FastAPI(title="Chat + Ollama + A1111 WebUI", lifespan=lifespan)
+app = FastAPI(title="ChatForge-WebUI", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -178,6 +178,22 @@ async def ollama_selection(req: OllamaSelection) -> dict[str, bool]:
 @app.get("/api/ollama/lookup")
 async def ollama_lookup() -> dict[str, Any]:
     return ollama_warm.manager.status()
+
+
+class OllamaLookupSettings(BaseModel):
+    enabled: bool = Field(strict=True)
+
+
+@app.put("/api/ollama/lookup")
+async def set_ollama_lookup(req: OllamaLookupSettings) -> dict[str, Any]:
+    manager = ollama_warm.manager
+    try:
+        await manager.set_enabled(req.enabled)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+    except OSError as e:
+        raise HTTPException(500, "無法儲存 RAM 預先載入設定") from e
+    return manager.status()
 
 
 class OllamaLookupRequest(BaseModel):

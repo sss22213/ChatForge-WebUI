@@ -5,6 +5,8 @@ import { useT, LANGS } from "../i18n";
 import {
   fetchStorage,
   fetchModels,
+  fetchLookupStatus,
+  setLookupEnabled,
   setStorage as apiSetStorage,
   fetchPromptHistoryDir,
   fetchSkillsDir,
@@ -246,6 +248,7 @@ export default function SettingsModal({ onClose }) {
               onChange={(v) => setSettings({ sendGenInfo: v })}
               hint={t("sendGenInfoHint")}
             />
+            <LookupToggle />
             <Toggle
               label={t("autoCompact")}
               checked={!!settings.autoCompact}
@@ -793,18 +796,65 @@ function Num({ label, value, onChange, step = 1 }) {
   );
 }
 
-function Toggle({ label, checked, onChange, hint }) {
+function LookupToggle() {
+  const t = useT();
+  const [status, setStatus] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const request = new AbortController();
+    fetchLookupStatus(request.signal)
+      .then(setStatus)
+      .catch(() => { if (!request.signal.aborted) setStatus({ failed: true }); });
+    return () => request.abort();
+  }, []);
+
+  const toggle = async (enabled) => {
+    setSaving(true);
+    setError("");
+    try {
+      setStatus(await setLookupEnabled(enabled));
+      // 同步對話工具的 RAM 狀態，包含關閉時已停止輪詢的情況。
+      document.dispatchEvent(new Event("ollama-lookup-changed"));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  let hint = "loading";
+  if (status?.failed) hint = "lookup_error";
+  else if (status) hint = status.available ? "lookupToggleHint" : "lookupUnavailable";
+
   return (
     <div className="space-y-1">
-      <label className="flex cursor-pointer items-center justify-between">
+      <Toggle
+        label={t("lookupToggle")}
+        checked={!!status?.enabled}
+        disabled={!status?.available || saving}
+        onChange={toggle}
+        hint={t(hint)}
+      />
+      {error && <p role="alert" className="text-xs text-amber-300">{error}</p>}
+    </div>
+  );
+}
+
+function Toggle({ label, checked, onChange, hint, disabled = false }) {
+  return (
+    <div className="space-y-1">
+      <label className={`flex items-center justify-between gap-3 ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`}>
         <span className="text-sm text-gray-300">{label}</span>
         <button
           type="button"
           role="switch"
           aria-checked={checked}
           aria-label={label}
+          disabled={disabled}
           onClick={() => onChange(!checked)}
-          className={`relative h-6 w-11 rounded-full transition ${
+          className={`relative h-6 w-11 shrink-0 rounded-full transition disabled:cursor-not-allowed disabled:opacity-50 ${
             checked ? "bg-emerald-600" : "bg-ink-600"
           }`}
         >

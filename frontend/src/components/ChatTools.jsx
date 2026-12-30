@@ -68,10 +68,12 @@ function useLookup(model, expanded) {
     };
     refresh();
     document.addEventListener("visibilitychange", refresh);
+    document.addEventListener("ollama-lookup-changed", refresh);
     return () => {
       clearTimeout(timer);
       request?.abort();
       document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("ollama-lookup-changed", refresh);
     };
   }, [model, expanded, action]);
   return {
@@ -201,7 +203,7 @@ export default function ChatTools() {
             ))}
           </div>
           {unavailable && <p className="text-xs text-amber-200">{t(empty ? "toolsEmpty" : "toolsBusy")}</p>}
-          {engine === "ollama" && (
+          {engine === "ollama" && lookup?.state !== "disabled" && (
             <div data-testid="lookup-status" className="rounded-xl bg-ink-900 p-3">
               <div className="flex flex-wrap items-center gap-2">
                 <MemoryStick size={16} />{t("lookupTitle")}

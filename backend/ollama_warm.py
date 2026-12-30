@@ -342,6 +342,8 @@ class TableManager:
     """事件迴圈管理模型的使用狀態。單一工作執行緒依序釋放舊檔、鎖定新檔。"""
 
     def __init__(self) -> None:
+        self._available = False
+        self._toggle_lock = asyncio.Lock()
         self._pool: ThreadPoolExecutor | None = None
         self._watcher: asyncio.Task | None = None
         self._wake = asyncio.Event()
@@ -359,9 +361,27 @@ class TableManager:
         self._last_ok = 0.0
 
     async def start(self) -> None:
-        if self._pool or not OLLAMA_MODELS_DIR:
-            return
-        if not await asyncio.to_thread((Path(OLLAMA_MODELS_DIR) / "blobs").is_dir):
+        self._available = bool(OLLAMA_MODELS_DIR) and await asyncio.to_thread(
+            (Path(OLLAMA_MODELS_DIR) / "blobs").is_dir
+        )
+        if self._available and settings_store.get_ollama_lookup_enabled():
+            self._start_worker()
+
+    async def set_enabled(self, enabled: bool) -> None:
+        # 等前一次關閉完成，才讓新工作執行緒使用同一份 RAM 額度。
+        async with self._toggle_lock:
+            if enabled and not self._available:
+                raise RuntimeError("請先設定 OLLAMA_MODELS_DIR 並掛載 Ollama 模型目錄")
+            if enabled == (self._pool is not None):
+                return
+            settings_store.set_ollama_lookup_enabled(enabled)
+            if enabled:
+                self._start_worker()
+            else:
+                await self.close()
+
+    def _start_worker(self) -> None:
+        if self._pool:
             return
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ollama-table")
         self._wake = asyncio.Event()
@@ -369,14 +389,16 @@ class TableManager:
         self._watcher = asyncio.create_task(self._watch())
 
     async def close(self) -> None:
-        if self._watcher:
-            self._watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._watcher
-            self._watcher = None
+        watcher, self._watcher = self._watcher, None
+        if watcher:
+            watcher.cancel()
+        # 在第一次 await 前取消預載、排入解鎖工作並停止接受新的預載。
         self._clear_models()
-        if self._pool:
-            pool, self._pool = self._pool, None
+        pool, self._pool = self._pool, None
+        if watcher:
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+        if pool:
             await asyncio.to_thread(pool.shutdown)
 
     def _clear_models(self) -> None:
@@ -527,6 +549,8 @@ class TableManager:
             self._wake.set()
 
     async def refresh(self, client: httpx.AsyncClient) -> None:
+        if not self._pool:
+            return
         base = settings_store.get_ollama_url()
         if base != self._base:
             self._base = base
@@ -599,7 +623,8 @@ class TableManager:
             shared = any(name in owners and self._tables[name].state in ("pending", "locking", "locked")
                          for name in blobs)
             released[key] = "shared" if shared else "released"
-        return {"enabled": self._pool is not None, "memlock_limit_bytes": _memlock_limit(),
+        return {"available": self._available, "enabled": self._pool is not None,
+                "memlock_limit_bytes": _memlock_limit(),
                 "tables": tables, "released": released}
 
 

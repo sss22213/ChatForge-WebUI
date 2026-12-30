@@ -86,7 +86,7 @@ export default function Sidebar({ open, onClose }) {
         </div>
 
         <div className="border-t border-ink-700 p-3 text-xs text-gray-500">
-          Chat · Ollama · A1111
+          ChatForge-WebUI
         </div>
       </aside>
     </>

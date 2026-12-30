@@ -19,6 +19,9 @@ try {
   const requests = [];
   const selections = [];
   const lookupActions = [];
+  let lookupAvailable = true;
+  let lookupEnabled = true;
+  let failToggle = false;
   let released = false;
   const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64");
   await page.route("**/images/**", (route) => route.fulfill({ body: pixel, contentType: "image/png" }));
@@ -29,6 +32,10 @@ try {
       selections.push(route.request().postDataJSON());
       return route.continue();
     }
+    if (path === "/api/ollama/lookup" && route.request().method() === "PUT") {
+      if (failToggle) return route.fulfill({ status: 500, json: { detail: "Cannot save setting" } });
+      lookupEnabled = route.request().postDataJSON().enabled;
+    }
     if (path.startsWith("/api/ollama/lookup/")) {
       const { model } = route.request().postDataJSON();
       lookupActions.push([path.split("/").at(-1), model]);
@@ -38,7 +45,8 @@ try {
     if (/^\/api\/(chat|conversations)(\/|$)/.test(path)) return route.continue();
     const data = {
       "/api/engines": { ollama: true, strata: true }, "/api/models": [{ name: "mock", supports_tools: true }, { name: "other" }],
-      "/api/ollama/lookup": { enabled: true, released: released ? { mock: "released" } : {}, tables: [
+      "/api/ollama/lookup": { available: lookupAvailable, enabled: lookupAvailable && lookupEnabled,
+        released: released ? { mock: "released" } : {}, tables: [
         { models: ["mock"], state: "small", total_bytes: 0, locked_bytes: 0 },
         { models: ["mock"], state: "locked", total_bytes: 3 * 2 ** 30, locked_bytes: 3 * 2 ** 30 },
         { models: ["other"], state: "fallback", total_bytes: 2 ** 30, locked_bytes: 0, detail: "memlock limit" },
@@ -91,6 +99,29 @@ try {
   await page.getByRole("dialog").getByRole("button", { name: "取消" }).click();
   assert.equal(requests.length, 0);
   console.log("OK chat tools, active model RAM, branch and subagent shortcuts");
+  const ramSwitch = page.getByRole("switch", { name: "Ollama RAM 預先載入" });
+  const done = page.getByRole("button", { name: "完成", exact: true });
+  await byTitle("設定").last().click();
+  await page.getByRole("switch", { name: "Ollama RAM 預先載入", checked: true }).waitFor();
+  failToggle = true;
+  await ramSwitch.click();
+  await page.getByRole("alert").filter({ hasText: "Cannot save setting" }).waitFor();
+  assert.ok(await ramSwitch.isChecked());
+  failToggle = false;
+  await ramSwitch.click();
+  await page.getByTestId("lookup-badge").waitFor({ state: "detached" });
+  assert.equal(await ramSwitch.isChecked(), false);
+  await done.click();
+  await tool("對話功能").click();
+  await panel.waitFor();
+  assert.equal(await lookup.count(), 0);
+  await page.keyboard.press("Escape");
+  await byTitle("設定").last().click();
+  await ramSwitch.click();
+  await page.getByTestId("lookup-badge").waitFor();
+  assert.ok(await ramSwitch.isChecked());
+  await done.click();
+  console.log("OK RAM setting, failed save, disabling and re-enabling chat controls");
   await send("gallery");
   await page.locator('aside [title="生成圖片中"]').waitFor();
   await page.locator("aside").getByText("生成圖片中", { exact: true }).waitFor();
@@ -225,6 +256,13 @@ try {
   console.log("OK independent fork, model and system preferences, summary");
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload({ waitUntil: "networkidle" });
+  lookupAvailable = false;
+  await byTitle("設定").first().click();
+  await page.getByText(/OLLAMA_MODELS_DIR/).waitFor();
+  assert.ok(await ramSwitch.isDisabled());
+  assert.equal(await ramSwitch.isChecked(), false);
+  await done.click();
+  lookupAvailable = true;
   await tool("子代理").click();
   assert.ok(await page.getByRole("switch", { name: "允許模型分派子任務" }).isChecked());
   await page.keyboard.press("Escape");

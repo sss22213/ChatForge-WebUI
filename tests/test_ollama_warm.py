@@ -42,6 +42,8 @@ class LookupTests(unittest.IsolatedAsyncioTestCase):
                   + struct.pack("<IQIQ", 1, 128, 0, 0))
         self.blob.write_bytes(header.ljust((len(header) + 31) // 32 * 32, b"\0") + bytes(2 * PAGE))
         self.enterContext(patch.object(warm, "OLLAMA_MODELS_DIR", str(root)))
+        self.enterContext(patch.object(warm.settings_store, "SETTINGS_FILE", root / "app_settings.json"))
+        self.enterContext(patch.dict(warm.settings_store._settings))
         self.enterContext(patch.object(warm, "MIN_TABLE_BYTES", 512))
         self.enterContext(patch.object(warm, "CHUNK_BYTES", PAGE))
         self.memory = self.enterContext(patch.object(warm, "memory_available", return_value=4 << 30))
@@ -455,8 +457,67 @@ class LookupTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_mount_no_polling(self):
         with patch.object(warm, "OLLAMA_MODELS_DIR", ""), patch.object(self.manager, "_watch") as watch:
             async with main.lifespan(main.app):
-                self.assertFalse((await main.ollama_lookup())["enabled"])
+                status = await main.ollama_lookup()
+                self.assertFalse(status["available"])
+                self.assertFalse(status["enabled"])
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://webui") as web:
+                    self.assertEqual((await web.put("/api/ollama/lookup", json={"enabled": True})).status_code, 409)
                 watch.assert_not_called()
+
+    async def test_global_toggle_unlocks_all_models_and_survives_restart(self):
+        self.check_lock_support()
+        await self.start()
+        self.running.append({"name": "alias"})
+        await self.refresh()
+        self.assertEqual(locked_bytes(), self.before + 3 * PAGE)
+        url = "/api/ollama/lookup"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://webui") as web:
+            with self.manager.using("qwen4"):
+                response = await web.put(url, json={"enabled": False})
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(response.json()["available"])
+                self.assertFalse(response.json()["enabled"])
+                self.assertEqual(response.json()["tables"], [])
+                self.assertEqual(locked_bytes(), self.before)
+                self.assertEqual((await web.post(url + "/preload", json={"model": "qwen4"})).status_code, 409)
+                await self.manager.refresh(self.client)
+                self.assertEqual(self.shown, ["qwen4:latest", "alias"])
+
+            # Simulate a fresh process reading the persisted setting over the default.
+            warm.settings_store._settings["ollama_lookup_enabled"] = True
+            warm.settings_store.load()
+            with patch.object(self.manager, "_watch", AsyncMock()) as watch:
+                await self.manager.start()
+                watch.assert_not_called()
+                self.assertFalse((await web.get(url)).json()["enabled"])
+                for _ in range(2):
+                    self.assertTrue((await web.put(url, json={"enabled": True})).json()["enabled"])
+                watch.assert_called_once()
+            self.assertTrue(json.loads(warm.settings_store.SETTINGS_FILE.read_text())["ollama_lookup_enabled"])
+            self.assertEqual((await self.refresh())[0]["state"], "locked")
+
+    async def test_failed_toggle_keeps_previous_state(self):
+        await self.start()
+        url = "/api/ollama/lookup"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://webui") as web:
+            self.assertEqual((await web.put(url, json={"enabled": "false"})).status_code, 422)
+            with patch.object(warm.settings_store, "_save", side_effect=PermissionError):
+                self.assertEqual((await web.put(url, json={"enabled": False})).status_code, 500)
+            self.assertTrue((await web.get(url)).json()["enabled"])
+            self.assertTrue(warm.settings_store.get_ollama_lookup_enabled())
+
+    async def test_disable_during_manual_preload_discards_late_response(self):
+        await self.start()
+
+        async def disable_during_show(request):
+            await self.manager.set_enabled(False)
+            return self.mock_ollama(request)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(disable_during_show))
+        with patch.object(httpx, "AsyncClient", return_value=client), self.assertRaises(RuntimeError):
+            await self.manager.preload("qwen4")
+        self.assertEqual(self.manager.status()["tables"], [])
+        self.assertEqual(locked_bytes(), self.before)
 
     async def test_connection_grace_avoids_reloading_after_short_outage(self):
         self.check_lock_support()

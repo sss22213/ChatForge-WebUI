@@ -105,6 +105,7 @@ _settings: dict = {
     "skills_dir": "",
     # 允許模型執行技能資料夾內的 Python 腳本（run_skill_script）；預設關閉
     "skill_scripts": False,
+    "ollama_lookup_enabled": True,  # 沿用舊版行為，掛載模型目錄後自動預載大型查表
     "langgraph_enabled": False,  # 允許執行 LangGraph 工作流（伺服器上跑專案的 Python）
     "langgraph_dir": "",  # 工作流資料夾覆寫；空＝env 預設（LANGGRAPH_DIR）
     # 技能提示詞注入長度上限（字元）；0＝無上限
@@ -443,6 +444,20 @@ def same_origin(a: str, b: str) -> bool:
 
 def get_ollama_url() -> str:
     return effective_url(_settings["sources"]["ollama"])
+
+
+def get_ollama_lookup_enabled() -> bool:
+    return _settings["ollama_lookup_enabled"]
+
+
+def set_ollama_lookup_enabled(enabled: bool) -> None:
+    previous = get_ollama_lookup_enabled()
+    _settings["ollama_lookup_enabled"] = enabled
+    try:
+        _save()
+    except OSError:
+        _settings["ollama_lookup_enabled"] = previous
+        raise
 
 
 def get_a1111_url() -> str:
